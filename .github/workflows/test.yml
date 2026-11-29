@@ -1,0 +1,31 @@
+name: Test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    # The job only checks out the code and runs the suite.
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # 22.12 is the floor declared in package.json engines, so it is tested rather
+        # than asserted.
+        node-version: ['22.12', '24', '26']
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - run: npm ci
+
+      # `npm test` builds too; building first reports a compile error as a build failure.
+      - run: npm run build
+
+      - run: npm test
