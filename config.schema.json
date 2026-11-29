@@ -1,0 +1,68 @@
+{
+  "pluginAlias": "SwidgetPanasonicERV",
+  "pluginType": "platform",
+  "singular": true,
+  "headerDisplay": "Panasonic ERVs on the Swidget Wi-Fi Control Module (WP100PBA), over the module's local API. The module must first be set up for local control with an access key: see the README.",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "name": {
+        "title": "Platform name",
+        "type": "string",
+        "default": "Swidget ERV"
+      },
+      "devices": {
+        "title": "ERVs",
+        "type": "array",
+        "minItems": 1,
+        "items": {
+          "type": "object",
+          "required": ["name", "accessKey"],
+          "properties": {
+            "name": {
+              "title": "Name",
+              "type": "string",
+              "default": "ERV"
+            },
+            "accessKey": {
+              "title": "Access key",
+              "type": "string",
+              "description": "The key set when the module was provisioned for local control."
+            },
+            "host": {
+              "title": "IP address",
+              "type": "string",
+              "description": "Optional. Leave empty to find the module on the network. The plugin follows the module if its address changes."
+            },
+            "allowOff": {
+              "title": "Allow turning the ERV off from Home",
+              "type": "boolean",
+              "default": false,
+              "description": "Off by default: Home, Siri and scenes then cannot stop ventilation, and a tap on Off snaps back."
+            },
+            "boostMinutes": {
+              "title": "Boost length (minutes)",
+              "type": "integer",
+              "default": 20,
+              "minimum": 0,
+              "maximum": 240,
+              "description": "How long a Boost started from Home lasts before the ERV returns to its speed. 0 keeps it on until turned off."
+            },
+            "modeSwitches": {
+              "title": "Show ventilation mode switches",
+              "type": "boolean",
+              "default": false,
+              "description": "Supply Only, Exhaust Only and Recirculate switches. With all off the ERV exchanges heat."
+            },
+            "outdoorSensor": {
+              "title": "Show the outdoor temperature and humidity",
+              "type": "boolean",
+              "default": false,
+              "description": "As a separate accessory, so it never counts as a room's climate."
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,47 @@
+{
+  "name": "homebridge-swidget-erv",
+  "displayName": "Swidget ERV",
+  "version": "0.1.0",
+  "description": "Homebridge plugin for Panasonic ERVs on the Swidget Wi-Fi Control Module (WP100PBA), over the module's local API",
+  "author": "Durmus Karatay",
+  "main": "dist/index.js",
+  "bin": {
+    "swidget-erv-provision": "dist/provision.js"
+  },
+  "files": [
+    "dist",
+    "config.schema.json",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node --eval \"fs.rmSync('dist',{recursive:true,force:true})\" && tsc",
+    "build:test": "node --eval \"fs.rmSync('dist-test',{recursive:true,force:true})\" && tsc -p tsconfig.test.json",
+    "pretest": "npm run build && npm run build:test",
+    "test": "node --test dist-test/*.test.js",
+    "prepublishOnly": "npm test"
+  },
+  "license": "Apache-2.0",
+  "keywords": [
+    "homebridge-plugin",
+    "supports-hap",
+    "swidget",
+    "panasonic",
+    "erv",
+    "ventilation",
+    "balancedhome",
+    "intelli-balance"
+  ],
+  "engines": {
+    "node": "^22.12.0 || ^24.0.0 || ^26.0.0",
+    "homebridge": "^1.8.0 || ^2.0.0"
+  },
+  "dependencies": {
+    "ws": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.13.3",
+    "@types/ws": "^8.18.2",
+    "homebridge": "^2.5.0",
+    "typescript": "^5.9.3"
+  }
+}

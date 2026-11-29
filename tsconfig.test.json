@@ -1,0 +1,12 @@
+{
+  // Tests compile separately so test code never reaches the published package.
+  // Compiled tests land in dist-test/, next to dist/, so `../dist/...` resolves.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "outDir": "./dist-test",
+    "rootDir": "./test",
+    "declaration": false,
+    "sourceMap": true
+  },
+  "include": ["test/**/*"]
+}
