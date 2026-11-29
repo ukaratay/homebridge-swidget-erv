@@ -186,7 +186,12 @@ export class SwidgetClient {
     });
     ws.on('error', (err) => {
       const rejected = /Unexpected server response: (401|403)/.exec(err.message);
-      const reason = rejected ? `the module rejected the access key (HTTP ${rejected[1]})` : this.scrub(err.message);
+      // The module accepts the upgrade even for a wrong key, then writes a plain
+      // HTTP 403 into the stream, which ws reports as a corrupt frame.
+      const rejectedInStream = !delivered && /Invalid WebSocket frame/.test(err.message);
+      const reason = rejected ? `the module rejected the access key (HTTP ${rejected[1]})`
+        : rejectedInStream ? 'the module rejected the access key (HTTP 403)'
+          : this.scrub(err.message);
       this.log.debug(`${this.host}: WebSocket error: ${reason}`);
       // Keep the first reason: a forced close adds an error of its own.
       lastError ||= reason;

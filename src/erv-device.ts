@@ -128,7 +128,10 @@ export class ErvDevice {
       // Pushes resume on their own; ask once so Home is current right away.
       this.onMessage(await client.request('state'));
     } catch (err) {
-      this.log.warn(`${this.config.name}: reading the module failed: ${(err as Error).message}`);
+      const message = (err as Error).message;
+      // A dropped connection is already reported by the client.
+      const level = message === 'connection closed' ? 'debug' : 'warn';
+      this.log[level](`${this.config.name}: reading the module failed: ${message}`);
       // Without accessories nothing would come of the pushes; start over.
       if (!this.accessory) {
         client.reconnect();

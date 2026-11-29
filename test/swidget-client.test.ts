@@ -1,7 +1,10 @@
 // The client against a local TLS WebSocket server that behaves like the module.
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import https from 'node:https';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
@@ -13,7 +16,16 @@ import { pinId, type PinStore } from '../dist/pin-store.js';
 import { type ClientOptions, SwidgetClient } from '../dist/swidget-client.js';
 import { fakeLog, type Logged } from './helpers.js';
 
-const fixture = (name: string) => readFileSync(join(__dirname, '..', 'test', 'fixtures', name));
+// Two throwaway self-signed certificates, made per run so no private key lives in the
+// repository. They stand in for the module's own certificate and an impostor's.
+const certDir = mkdtempSync(join(tmpdir(), 'swidget-erv-certs-'));
+for (const name of ['a', 'b']) {
+  execFileSync('openssl', [
+    'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', `/CN=test-module-${name}`,
+    '-keyout', join(certDir, `test-${name}.key`), '-out', join(certDir, `test-${name}.crt`),
+  ], { stdio: 'ignore' });
+}
+const fixture = (name: string) => readFileSync(join(certDir, name));
 
 class MemoryPins implements PinStore {
   pins = new Map<string, string>();
@@ -26,6 +38,8 @@ interface ModuleBehaviour {
   stallHandshake?: boolean;
   /** Answer the upgrade with 401, as for a wrong key. */
   rejectKey?: boolean;
+  /** Accept the upgrade, then write a plain HTTP 403 into the stream, as the real module does for a wrong key. */
+  rejectKeyInStream?: boolean;
   /** Send no push on connect. */
   quiet?: boolean;
   /** Ignore requests. */
@@ -47,6 +61,14 @@ async function fakeModule(cert: 'a' | 'b', behaviour: ModuleBehaviour = {}) {
     }
     if (behaviour.rejectKey) {
       socket.end('HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n');
+      return;
+    }
+    if (behaviour.rejectKeyInStream) {
+      const accept = createHash('sha1').update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+      const body = '{"error":"Incorrect Authorization Token"}';
+      socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+      // The real module then closes the connection.
+      socket.end(`HTTP/1.1 403\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n${body}`);
       return;
     }
     wss.handleUpgrade(req, socket, head, (ws) => {
@@ -207,6 +229,18 @@ test('a pin that cannot be saved does not stop the connection', async () => {
   c.start();
   await until(() => connected);
   assert.ok(logs.some((l) => l.level === 'warn' && /could not save the certificate pin/.test(l.message)));
+  c.stop();
+  await mod.close();
+});
+
+test('a wrong key that the module refuses inside the WebSocket is reported as a rejected key', async () => {
+  const mod = await fakeModule('a', { rejectKeyInStream: true });
+  let failures = 0;
+  const logs: Logged[] = [];
+  const c = client(mod.port, new MemoryPins(), logs, { onDisconnected: (n) => (failures = n) });
+  c.start();
+  await until(() => failures > 0);
+  assert.ok(logs.some((l) => l.level === 'error' && /rejected the access key \(HTTP 403\)/.test(l.message)), JSON.stringify(logs));
   c.stop();
   await mod.close();
 });

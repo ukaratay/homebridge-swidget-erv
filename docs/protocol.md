@@ -44,6 +44,7 @@ this module.**
   |---|---|
   | `401 {"error":"Missing Required Authorization Tokan"}` | No key header, or `Authorization: Bearer` |
   | `403 {"error":"Security Key not set."}` | Any key, before the module was provisioned with one |
+  | `403 {"error":"Incorrect Authorization Token"}` | A wrong key, after provisioning |
   | `404` body `Nothing matches the given URI` | Unknown path, or a feature this module lacks |
 
 ## Discovery
@@ -106,6 +107,11 @@ All take the key header. ⚠ marks requests that change the device; none of thos
 
 `wss://<ip>/api/v1/sock?x-secret-key=<key>`. The key is in the URL, so the URL must never
 be logged. *Observed.*
+
+A wrong key is not refused at the upgrade: the module answers `101 Switching Protocols`,
+then writes a plain `HTTP/1.1 403` response with `{"error":"Incorrect Authorization Token"}`
+into the stream. A WebSocket client reports that as a corrupt frame (the `H` of `HTTP` sets
+the RSV1 bit). *Observed.*
 
 **Server push.** Unprompted messages with `"request_id":"DYNAMIC_UPDATE"` carry the full
 state (`insert`, `host`, `connection`, same shape as `GET /api/v1/state`). With nothing
