@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, mock, test } from 'node:test';
 
-import { OFF_GRACE_MS } from '../dist/erv-accessory.js';
-import { C, get, harness, hap, S, set, shown, state } from './helpers.js';
+import { ErvAccessory, OFF_GRACE_MS, WRITE_HOLD_MS } from '../dist/erv-accessory.js';
+import { C, config, fakeLog, get, harness, hap, S, set, shown, state, SUMMARY } from './helpers.js';
 
 beforeEach(() => mock.timers.enable({ apis: ['setTimeout', 'Date'] }));
 afterEach(() => mock.timers.reset());
@@ -59,14 +59,15 @@ test('with allowOff, Off is sent and shows at once', async () => {
   assert.equal(shown(h.fan, C.Active), C.Active.INACTIVE);
 });
 
-test('On is sent only when the ERV is off', async () => {
-  const h = harness();
-  h.erv.update(state({ on: true }));
-  await set(h.fan, C.Active, C.Active.ACTIVE);
-  assert.deepEqual(h.commands, []);
-  h.erv.update(state({ on: false }));
-  await set(h.fan, C.Active, C.Active.ACTIVE);
-  assert.deepEqual(h.commands, [['toggle', { state: 'on' }]]);
+test('On is sent only when Home shows the ERV off', async () => {
+  const on = harness();
+  on.erv.update(state({ on: true }));
+  await set(on.fan, C.Active, C.Active.ACTIVE);
+  assert.deepEqual(on.commands, []);
+  const off = harness();
+  off.erv.update(state({ on: false })); // off at startup: shown at once
+  await set(off.fan, C.Active, C.Active.ACTIVE);
+  assert.deepEqual(off.commands, [['toggle', { state: 'on' }]]);
 });
 
 test('an off the ERV reports by itself shows only after the grace period (defrost)', () => {
@@ -180,14 +181,16 @@ test('mode switches select a mode, and turning the active one off returns to hea
   assert.deepEqual(h.commands, [['mode', 'supply'], ['mode', 'heatExchange']]);
 });
 
-test('while unreachable every read is No Response, and it recovers', async () => {
+test('while unreachable every read is No Response, and the next state recovers it', async () => {
   const h = harness();
   h.erv.update(state());
-  h.erv.setReachable(false);
+  h.erv.setUnreachable();
   await assert.rejects(get(h.fan, C.Active), NO_RESPONSE);
   await assert.rejects(get(h.boost, C.On), NO_RESPONSE);
-  h.erv.setReachable(true);
+  assert.equal(h.logs.filter((l) => /not reachable/.test(l.message)).length, 1);
+  h.erv.update(state());
   assert.equal(await get(h.fan, C.Active), C.Active.ACTIVE);
+  assert.ok(h.logs.some((l) => /reachable again/.test(l.message)));
 });
 
 test('before the first state every read is No Response', async () => {
@@ -200,4 +203,87 @@ test('a failed command reports No Response to Home', async () => {
   h.erv.update(state());
   (h.erv as unknown as { control: { command: () => Promise<never> } }).control.command = () => Promise.reject(new Error('not connected'));
   await assert.rejects(set(h.boost, C.On, true), NO_RESPONSE);
+});
+
+test('a requested Off shows at once, even if a push from before it arrives first', async () => {
+  const h = harness({ allowOff: true });
+  h.erv.update(state({ on: true }));
+  await set(h.fan, C.Active, C.Active.INACTIVE);
+  h.erv.update(state({ on: true })); // sent before the module acted
+  assert.equal(shown(h.fan, C.Active), C.Active.INACTIVE);
+  h.erv.update(state({ on: false }));
+  assert.equal(shown(h.fan, C.Active), C.Active.INACTIVE);
+});
+
+test('a failed Off leaves no trace: a later defrost blip still gets its grace', async () => {
+  const h = harness({ allowOff: true });
+  h.erv.update(state({ on: true }));
+  (h.erv as unknown as { control: { command: () => Promise<never> } }).control.command = () => Promise.reject(new Error('not connected'));
+  await assert.rejects(set(h.fan, C.Active, C.Active.INACTIVE));
+  mock.timers.tick(1);
+  assert.equal(shown(h.fan, C.Active), C.Active.ACTIVE);
+  h.erv.update(state({ on: false }));
+  assert.equal(shown(h.fan, C.Active), C.Active.ACTIVE);
+});
+
+test('a push from before a write does not bounce the tile; an unconfirmed write gives way after the hold', async () => {
+  const h = harness();
+  h.erv.update(state({ boostRequested: false }));
+  await set(h.boost, C.On, true);
+  h.erv.update(state({ boostRequested: false }));
+  assert.equal(shown(h.boost, C.On), true);
+  mock.timers.tick(WRITE_HOLD_MS);
+  assert.equal(shown(h.boost, C.On), false);
+});
+
+test('a written speed holds until confirmed', async () => {
+  const h = harness();
+  h.erv.update(state({ speed: 'low' }));
+  await set(h.fan, C.RotationSpeed, 100);
+  h.erv.update(state({ speed: 'low' }));
+  assert.equal(shown(h.fan, C.RotationSpeed), 100);
+  h.erv.update(state({ speed: 'high' }));
+  h.erv.update(state({ speed: 'low' })); // a later change at the panel shows normally
+  assert.equal(shown(h.fan, C.RotationSpeed), 50);
+});
+
+test('an ERV that is off at startup shows Off at once', () => {
+  const h = harness();
+  h.erv.update(state({ on: false }));
+  assert.equal(shown(h.fan, C.Active), C.Active.INACTIVE);
+});
+
+test('On is not sent during a short off that Home is not shown', async () => {
+  const h = harness();
+  h.erv.update(state({ on: true }));
+  h.erv.update(state({ on: false })); // defrost blip
+  await set(h.fan, C.Active, C.Active.ACTIVE);
+  assert.deepEqual(h.commands, []);
+  mock.timers.tick(OFF_GRACE_MS);
+  await set(h.fan, C.Active, C.Active.ACTIVE);
+  assert.deepEqual(h.commands, [['toggle', { state: 'on' }]]);
+});
+
+test('a sensor without a valid reading serves its cached value instead of failing the tile', async () => {
+  const h = harness();
+  const temp = h.main.getServiceById(S.TemperatureSensor, 'indoor')!;
+  temp.getCharacteristic(C.CurrentTemperature).value = 19; // restored from the accessory cache
+  h.erv.update(state({ indoor: {} }));
+  assert.equal(await get(temp, C.CurrentTemperature), 19);
+});
+
+test('a cached accessory shows No Response until the module answers', () => {
+  const h = harness();
+  const active = h.fan.getCharacteristic(C.Active) as unknown as { statusCode: number };
+  assert.equal(active.statusCode, hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+  h.erv.update(state());
+  assert.equal(active.statusCode, hap.HAPStatus.SUCCESS);
+});
+
+test('a name given in Home survives a restart', () => {
+  const h = harness();
+  h.boost.setCharacteristic(C.ConfiguredName, 'Bathroom Boost');
+  const control = { command: async () => ({}) };
+  new ErvAccessory({ hap } as never, fakeLog() as never, config(), h.main as never, undefined, control, SUMMARY);
+  assert.equal(h.boost.getCharacteristic(C.ConfiguredName).value, 'Bathroom Boost');
 });

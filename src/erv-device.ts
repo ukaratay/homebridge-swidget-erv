@@ -24,7 +24,7 @@ export interface DeviceHost {
   /** The cached main accessory a device with this pin key built before, if any. */
   findCached(pinKey: string): PlatformAccessory | undefined;
   /** Called once, when the device knows its accessories. */
-  ready(uuids: string[]): void;
+  ready(): void;
 }
 
 // A connection that drops and comes back within this time does not show No Response.
@@ -36,6 +36,7 @@ const REDISCOVER_EVERY = 3;
 export class ErvDevice {
   private client?: SwidgetClient;
   private accessory?: ErvAccessory;
+  private main?: PlatformAccessory;
   private summary?: Summary;
   private state?: ErvState;
   private unreachableTimer?: NodeJS.Timeout;
@@ -55,7 +56,6 @@ export class ErvDevice {
     if (cached?.mac && cached.hostType) {
       this.summary = cached;
       this.buildAccessories(cached);
-      this.accessory?.setReachable(false);
     }
     if (this.config.host) {
       this.connect(this.config.host);
@@ -95,7 +95,7 @@ export class ErvDevice {
   }
 
   private connect(ip: string): void {
-    this.client = new SwidgetClient(ip, this.config.accessKey, this.pins, pinId(this.config.accessKey), this.log, {
+    this.client = new SwidgetClient(ip, this.config.accessKey, this.pins, this.log, {
       onConnected: () => void this.onConnected(),
       onMessage: (m) => this.onMessage(m),
       onDisconnected: (failures) => this.onDisconnected(failures),
@@ -105,29 +105,34 @@ export class ErvDevice {
 
   private async onConnected(): Promise<void> {
     const client = this.client!;
-    clearTimeout(this.unreachableTimer);
-    this.unreachableTimer = undefined;
     try {
+      const summary = parseSummary(await client.request('summary'));
+      if (!summary) {
+        throw new Error("the module's summary was not understood");
+      }
+      if (!isErv(summary.hostType)) {
+        this.log.error(`${this.config.name}: ${client.currentHost} drives a ${summary.hostType}, not a Panasonic ERV; it is not supported`);
+        this.stop();
+        return;
+      }
       if (!this.summary) {
-        const summary = parseSummary(await client.request('summary'));
-        if (!summary) {
-          this.log.error(`${this.config.name}: the module's summary was not understood`);
-          return;
-        }
-        if (!isErv(summary.hostType)) {
-          this.log.error(`${this.config.name}: ${client.currentHost} drives a ${summary.hostType}, not a Panasonic ERV; it is not supported`);
-          this.stop();
-          return;
-        }
-        this.summary = summary;
         this.log.info(`${this.config.name}: connected to ${summary.hostType}, firmware ${summary.version}`);
+        this.summary = summary;
         this.buildAccessories(summary);
+      } else if (summary.version !== this.summary.version) {
+        this.log.info(`${this.config.name}: module firmware is now ${summary.version}`);
+        this.summary = summary;
+        this.accessory?.updateInfo(summary);
+        this.saveSummary(summary);
       }
       // Pushes resume on their own; ask once so Home is current right away.
       this.onMessage(await client.request('state'));
-      this.accessory?.setReachable(true);
     } catch (err) {
       this.log.warn(`${this.config.name}: reading the module failed: ${(err as Error).message}`);
+      // Without accessories nothing would come of the pushes; start over.
+      if (!this.accessory) {
+        client.reconnect();
+      }
     }
   }
 
@@ -135,13 +140,15 @@ export class ErvDevice {
     const state = parseState(message, this.state);
     if (state) {
       this.state = state;
+      clearTimeout(this.unreachableTimer);
+      this.unreachableTimer = undefined;
       this.accessory?.update(state);
     }
   }
 
   private onDisconnected(failures: number): void {
     if (!this.unreachableTimer) {
-      this.unreachableTimer = setTimeout(() => this.accessory?.setReachable(false), UNREACHABLE_AFTER_MS);
+      this.unreachableTimer = setTimeout(() => this.accessory?.setUnreachable(), UNREACHABLE_AFTER_MS);
     }
     if (this.summary && failures > 0 && failures % REDISCOVER_EVERY === 0) {
       void this.followAddress(this.summary.mac);
@@ -169,11 +176,19 @@ export class ErvDevice {
     } else {
       this.host.removeAccessory(outdoorUuid);
     }
-    main.context.pinKey = pinId(this.config.accessKey);
-    main.context.summary = summary;
-    this.host.saveAccessory(main);
+    this.main = main;
+    this.saveSummary(summary);
     this.accessory = new ErvAccessory(api, this.log, this.config, main, outdoor, this.control, summary);
-    this.host.ready(outdoor ? [mainUuid, outdoorUuid] : [mainUuid]);
+    this.host.ready();
+  }
+
+  /** Lets the next start rebuild this ERV from the cache before it connects. */
+  private saveSummary(summary: Summary): void {
+    if (this.main) {
+      this.main.context.pinKey = pinId(this.config.accessKey);
+      this.main.context.summary = summary;
+      this.host.saveAccessory(this.main);
+    }
   }
 
   /** Commands go to whichever client is current; the accessory may exist before one does. */

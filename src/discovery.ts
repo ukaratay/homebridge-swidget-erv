@@ -47,9 +47,18 @@ export function discover(timeoutMs = 3_000): Promise<Found[]> {
   return new Promise((resolve) => {
     const found = new Map<string, Found>();
     const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    let done = false;
     const finish = () => {
+      if (done) {
+        return;
+      }
+      done = true;
       clearTimeout(timer);
-      socket.close();
+      try {
+        socket.close();
+      } catch {
+        // already closed
+      }
       resolve([...found.values()]);
     };
     const timer = setTimeout(finish, timeoutMs);
@@ -63,16 +72,19 @@ export function discover(timeoutMs = 3_000): Promise<Found[]> {
     const search = Buffer.from(
       ['M-SEARCH * HTTP/1.1', `HOST: ${MULTICAST}:${PORT}`, 'MAN: "ssdp:discover"', 'MX: 2', `ST: ${ST}`, '', ''].join('\r\n'),
     );
-    socket.bind(() => {
-      // UDP is lossy: ask twice.
-      socket.send(search, PORT, MULTICAST);
-      setTimeout(() => {
+    // UDP is lossy: ask twice.
+    const send = () => {
+      if (!done) {
         try {
           socket.send(search, PORT, MULTICAST);
         } catch {
-          // socket already closed
+          finish();
         }
-      }, 500);
+      }
+    };
+    socket.bind(() => {
+      send();
+      setTimeout(send, 500);
     });
   });
 }

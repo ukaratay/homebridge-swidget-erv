@@ -36,8 +36,8 @@ export function parseConfig(raw: unknown): DeviceConfig[] | string {
     if (typeof entry.accessKey !== 'string' || !entry.accessKey) {
       return `device ${i + 1} ("${name}") has no accessKey`;
     }
-    const minutes = entry.boostMinutes === undefined ? 20 : Number(entry.boostMinutes);
-    if (!Number.isInteger(minutes) || minutes < 0 || minutes > BOOST_MINUTES_MAX) {
+    const minutes = entry.boostMinutes === undefined ? 20 : entry.boostMinutes;
+    if (typeof minutes !== 'number' || !Number.isInteger(minutes) || minutes < 0 || minutes > BOOST_MINUTES_MAX) {
       return `device ${i + 1} ("${name}") has boostMinutes outside 0 to ${BOOST_MINUTES_MAX}`;
     }
     out.push({
@@ -49,6 +49,11 @@ export function parseConfig(raw: unknown): DeviceConfig[] | string {
       modeSwitches: entry.modeSwitches === true,
       outdoorSensor: entry.outdoorSensor === true,
     });
+  }
+  // The access key identifies an ERV across restarts (its certificate pin, its cached
+  // accessory), so two ERVs cannot share one.
+  if (new Set(out.map((d) => d.accessKey)).size < out.length) {
+    return 'two devices have the same accessKey; give each module its own';
   }
   if (out.filter((d) => !d.host).length > 1) {
     return 'only one device may leave out host; give each of the others its IP address';

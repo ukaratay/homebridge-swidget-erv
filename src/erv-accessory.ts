@@ -16,6 +16,10 @@ export interface ErvControl {
 // that react to the fan turning off do not fire on it.
 export const OFF_GRACE_MS = 60_000;
 
+// The module reports a written value 0.3 to 6 s later (measured), and pushes sent in
+// between still carry the old one. Until it confirms, Home keeps the value it wrote.
+export const WRITE_HOLD_MS = 10_000;
+
 // Slider stops: Low and High. Home snaps the slider to them.
 const LOW_PCT = 50;
 const HIGH_PCT = 100;
@@ -26,13 +30,16 @@ const MODE_SWITCHES: { mode: VentMode; label: string }[] = [
   { mode: 'recirculation', label: 'Recirculate' },
 ];
 
+type Held = { toggle: boolean; speed: Speed; boost: boolean; mode: VentMode };
+
 export class ErvAccessory {
   private state?: ErvState;
-  private reachable = true;
+  private reachable = false;
+  private saidUnreachable = false;
   private offSince?: number;
   private offTimer?: NodeJS.Timeout;
-  /** Set when we turned the ERV off, so that off shows at once. */
-  private offRequested = false;
+  private readonly holds = new Map<keyof Held, { value: unknown; until: number }>();
+  private holdTimer?: NodeJS.Timeout;
   private boostTimer?: NodeJS.Timeout;
   private lastRefusal = Number.NEGATIVE_INFINITY;
 
@@ -49,19 +56,18 @@ export class ErvAccessory {
     private readonly api: API,
     private readonly log: Logging,
     private readonly config: DeviceConfig,
-    accessory: PlatformAccessory,
-    outdoor: PlatformAccessory | undefined,
+    private readonly accessory: PlatformAccessory,
+    private readonly outdoor: PlatformAccessory | undefined,
     private readonly control: ErvControl,
     summary: Summary,
   ) {
     const { Service: S, Characteristic: C } = api.hap;
     const name = config.name;
 
-    setInfo(api, accessory, summary.hostType, summary.mac, summary.version);
+    this.updateInfo(summary);
 
     this.fan = accessory.getService(S.Fanv2) ?? accessory.addService(S.Fanv2, name);
     // Name only: ConfiguredName is not a Fanv2 characteristic, and hap-nodejs warns on it.
-    this.fan.setCharacteristic(C.Name, name);
     this.fan.setPrimaryService(true);
     this.fan.getCharacteristic(C.Active)
       .onGet(() => this.read(() => (this.shownOn() ? C.Active.ACTIVE : C.Active.INACTIVE)))
@@ -73,12 +79,12 @@ export class ErvAccessory {
 
     this.boost = this.service(accessory, S.Switch, 'boost', `${name} Boost`);
     this.boost.getCharacteristic(C.On)
-      .onGet(() => this.read(() => this.state?.boostRequested ?? false))
+      .onGet(() => this.read(() => this.shownBoost()))
       .onSet((v) => this.setBoost(v === true));
 
     this.filter = accessory.getService(S.FilterMaintenance) ?? accessory.addService(S.FilterMaintenance, `${name} Filter`);
     this.filter.getCharacteristic(C.FilterChangeIndication)
-      .onGet(() => this.read(() => (this.state?.filterDue ? C.FilterChangeIndication.CHANGE_FILTER : C.FilterChangeIndication.FILTER_OK)));
+      .onGet(() => this.read(() => this.filterIndication()));
     this.filter.getCharacteristic(C.ResetFilterIndication)
       .onSet(() => this.send('filter', { clean: true }, 'filter reset'));
     this.fan.addLinkedService(this.filter);
@@ -97,59 +103,80 @@ export class ErvAccessory {
       }
       const svc = this.service(accessory, S.Switch, `mode-${mode}`, `${name} ${label}`);
       svc.getCharacteristic(C.On)
-        .onGet(() => this.read(() => this.state?.mode === mode))
+        .onGet(() => this.read(() => this.shownMode() === mode))
         .onSet((v) => this.setMode(mode, v === true));
       this.modeServices.set(mode, svc);
     }
 
     if (outdoor) {
-      setInfo(api, outdoor, summary.hostType, `${summary.mac}-outdoor`, summary.version);
       this.outdoorTemp = this.service(outdoor, S.TemperatureSensor, 'outdoor', `${name} Outdoor Temperature`);
       this.outdoorHumidity = this.service(outdoor, S.HumiditySensor, 'outdoor', `${name} Outdoor Humidity`);
       this.bindReading(this.outdoorTemp, this.outdoorHumidity, () => this.state?.outdoor);
     }
+
+    // Until the module answers, Home shows No Response rather than cached values.
+    this.publish();
   }
 
-  /** Called with every state the module reports. */
+  /** Called with every state the module reports. A state also proves it is reachable. */
   update(state: ErvState): void {
     const previous = this.state;
     this.state = state;
 
     if (state.on) {
       this.offSince = undefined;
-      this.offRequested = false;
       clearTimeout(this.offTimer);
     } else if (this.offSince === undefined) {
-      this.offSince = Date.now();
-      clearTimeout(this.offTimer);
-      this.offTimer = setTimeout(() => this.publish(), OFF_GRACE_MS);
+      // An off we asked for, or the first state after startup, is real at once.
+      // Any other off may be a defrost blip and shows only once it has lasted.
+      const real = !previous || this.holds.get('toggle')?.value === false;
+      this.offSince = real ? Date.now() - OFF_GRACE_MS : Date.now();
+      if (!real) {
+        clearTimeout(this.offTimer);
+        this.offTimer = setTimeout(() => this.publish(), OFF_GRACE_MS);
+      }
     }
 
     if (!state.boostRequested) {
       this.clearBoostTimer();
     } else if (!this.boostTimer) {
-      // A boost we did not start (another app, or one running across a restart) gets
-      // the same limit as one started from Home.
+      // Started from Home, from another app, or before a restart: the same limit.
       this.armBoostTimer();
     }
 
     if (previous && previous.status !== state.status) {
       this.log.debug(`${this.config.name}: status ${previous.status} -> ${state.status}`);
     }
+    this.reachable = true;
+    if (this.saidUnreachable) {
+      this.saidUnreachable = false;
+      this.log.info(`${this.config.name}: reachable again`);
+    }
     this.publish();
   }
 
-  setReachable(reachable: boolean): void {
-    if (reachable === this.reachable) {
-      return;
+  /** Called when the module has been out of reach for a while. */
+  setUnreachable(): void {
+    if (!this.saidUnreachable) {
+      this.saidUnreachable = true;
+      this.log.info(`${this.config.name}: not reachable; Home shows No Response`);
     }
-    this.reachable = reachable;
-    this.log.info(`${this.config.name}: ${reachable ? 'reachable again' : 'not reachable; Home shows No Response'}`);
-    this.publish();
+    if (this.reachable) {
+      this.reachable = false;
+      this.publish();
+    }
+  }
+
+  updateInfo(summary: Summary): void {
+    setInfo(this.api, this.accessory, summary.hostType, summary.mac, summary.version);
+    if (this.outdoor) {
+      setInfo(this.api, this.outdoor, summary.hostType, `${summary.mac}-outdoor`, summary.version);
+    }
   }
 
   stop(): void {
     clearTimeout(this.offTimer);
+    clearTimeout(this.holdTimer);
     this.clearBoostTimer();
   }
 
@@ -157,35 +184,68 @@ export class ErvAccessory {
 
   private shownOn(): boolean {
     const s = this.state;
-    if (!s || s.on) {
+    if (!s) {
       return true;
     }
-    // Off shows at once when we asked for it, otherwise only once it has lasted.
-    const offLasted = this.offSince !== undefined && Date.now() - this.offSince >= OFF_GRACE_MS;
-    return !(this.offRequested || offLasted);
+    const held = this.held('toggle', s.on);
+    if (held !== s.on) {
+      return held;
+    }
+    if (s.on) {
+      return true;
+    }
+    // Off, but shown as on until it has lasted.
+    const lasted = this.offSince !== undefined && Date.now() - this.offSince >= OFF_GRACE_MS;
+    return !lasted;
   }
 
   private shownSpeed(): number {
-    return this.state?.speed === 'high' ? HIGH_PCT : LOW_PCT;
+    return this.held('speed', this.state?.speed ?? 'low') === 'high' ? HIGH_PCT : LOW_PCT;
+  }
+
+  private shownBoost(): boolean {
+    return this.held('boost', this.state?.boostRequested ?? false);
+  }
+
+  private shownMode(): VentMode {
+    return this.held('mode', this.state?.mode ?? 'heatExchange');
+  }
+
+  private filterIndication(): number {
+    const { FilterChangeIndication } = this.api.hap.Characteristic;
+    return this.state?.filterDue ? FilterChangeIndication.CHANGE_FILTER : FilterChangeIndication.FILTER_OK;
+  }
+
+  /** The value Home wrote, until the module reports it or the hold runs out. */
+  private held<K extends keyof Held>(fn: K, reported: Held[K]): Held[K] {
+    const h = this.holds.get(fn);
+    if (!h) {
+      return reported;
+    }
+    if (h.value === reported || Date.now() >= h.until) {
+      this.holds.delete(fn);
+      return reported;
+    }
+    return h.value as Held[K];
   }
 
   private publish(): void {
     const { Characteristic: C } = this.api.hap;
-    const s = this.state;
-    if (!this.reachable || !s) {
+    if (!this.reachable || !this.state) {
       const err = this.noResponse();
       for (const [svc, ch] of this.allCharacteristics()) {
         svc.updateCharacteristic(ch, err);
       }
       return;
     }
+    const s = this.state;
     this.fan.updateCharacteristic(C.Active, this.shownOn() ? C.Active.ACTIVE : C.Active.INACTIVE);
     this.fan.updateCharacteristic(C.RotationSpeed, this.shownSpeed());
-    this.boost.updateCharacteristic(C.On, s.boostRequested);
-    this.filter.updateCharacteristic(C.FilterChangeIndication,
-      s.filterDue ? C.FilterChangeIndication.CHANGE_FILTER : C.FilterChangeIndication.FILTER_OK);
-    for (const [mode, svc] of this.modeServices) {
-      svc.updateCharacteristic(C.On, s.mode === mode);
+    this.boost.updateCharacteristic(C.On, this.shownBoost());
+    this.filter.updateCharacteristic(C.FilterChangeIndication, this.filterIndication());
+    const mode = this.shownMode();
+    for (const [m, svc] of this.modeServices) {
+      svc.updateCharacteristic(C.On, mode === m);
     }
     this.publishReading(this.indoorTemp, this.indoorHumidity, s.indoor);
     if (this.outdoorTemp && this.outdoorHumidity) {
@@ -235,8 +295,9 @@ export class ErvAccessory {
 
   private async setActive(on: boolean): Promise<void> {
     if (on) {
-      if (this.state && !this.state.on) {
-        await this.send('toggle', { state: 'on' }, 'on');
+      // Not while a short off is still in its grace period: that off is not shown.
+      if (this.state && !this.shownOn()) {
+        await this.send('toggle', { state: 'on' }, 'on', 'toggle', true);
       }
       return;
     }
@@ -244,8 +305,7 @@ export class ErvAccessory {
       this.refuseOff();
       return;
     }
-    this.offRequested = true;
-    await this.send('toggle', { state: 'off' }, 'off');
+    await this.send('toggle', { state: 'off' }, 'off', 'toggle', false);
   }
 
   private async setSpeed(pct: number): Promise<void> {
@@ -255,29 +315,25 @@ export class ErvAccessory {
       return;
     }
     const speed: Speed = pct > LOW_PCT ? 'high' : 'low';
-    if (this.state?.speed === speed) {
+    if (this.held('speed', this.state?.speed ?? 'low') === speed) {
       return;
     }
     if (this.state?.status === 'boost' && !this.state.boostRequested) {
       this.log.info(`${this.config.name}: a wired boost switch is on; the ERV ignores speed changes until it ends`);
     }
-    await this.send('speed', speed, `speed ${speed}`);
+    await this.send('speed', speed, `speed ${speed}`, 'speed', speed);
   }
 
   private async setBoost(on: boolean): Promise<void> {
-    await this.send('boost', { mode: on ? 'on' : 'off' }, on ? 'boost on' : 'boost off');
-    if (on) {
-      this.armBoostTimer();
-    } else {
-      this.clearBoostTimer();
-    }
+    // The timer follows the reported state in update().
+    await this.send('boost', { mode: on ? 'on' : 'off' }, on ? 'boost on' : 'boost off', 'boost', on);
   }
 
   private async setMode(mode: VentMode, on: boolean): Promise<void> {
     if (on) {
-      await this.send('mode', mode, `mode ${mode}`);
-    } else if (this.state?.mode === mode) {
-      await this.send('mode', 'heatExchange', 'mode heatExchange');
+      await this.send('mode', mode, `mode ${mode}`, 'mode', mode);
+    } else if (this.shownMode() === mode) {
+      await this.send('mode', 'heatExchange', 'mode heatExchange', 'mode', 'heatExchange');
     }
   }
 
@@ -290,12 +346,22 @@ export class ErvAccessory {
     setTimeout(() => this.publish(), 300);
   }
 
-  private async send(fn: string, value: unknown, what: string): Promise<void> {
+  private async send<K extends keyof Held>(fn: string, value: unknown, what: string, hold?: K, shown?: Held[K]): Promise<void> {
     this.log.info(`${this.config.name}: ${what}`);
+    if (hold) {
+      this.holds.set(hold, { value: shown, until: Date.now() + WRITE_HOLD_MS });
+      // If the module never confirms, show what it reports once the hold runs out.
+      clearTimeout(this.holdTimer);
+      this.holdTimer = setTimeout(() => this.publish(), WRITE_HOLD_MS);
+    }
     try {
       await this.control.command(fn, value);
     } catch (err) {
+      if (hold) {
+        this.holds.delete(hold);
+      }
       this.log.warn(`${this.config.name}: ${what} failed: ${(err as Error).message}`);
+      setTimeout(() => this.publish(), 0);
       throw this.noResponse();
     }
   }
@@ -321,28 +387,26 @@ export class ErvAccessory {
   // ---- service plumbing --------------------------------------------------------
 
   private service(accessory: PlatformAccessory, type: WithUUID<typeof Service>, subtype: string, name: string): Service {
+    const existing = accessory.getServiceById(type, subtype);
+    if (existing) {
+      return existing; // keep any name given in Home
+    }
     const { Characteristic: C } = this.api.hap;
-    const svc = accessory.getServiceById(type, subtype) ?? accessory.addService(type, name, subtype);
+    const svc = accessory.addService(type, name, subtype);
     // Declared first so hap-nodejs does not warn; ConfiguredName is the name Home shows.
     svc.addOptionalCharacteristic(C.ConfiguredName);
     svc.setCharacteristic(C.ConfiguredName, name);
-    svc.setCharacteristic(C.Name, name);
     return svc;
   }
 
   private bindReading(temp: Service, humidity: Service, reading: () => ErvState['indoor'] | undefined): void {
     const { Characteristic: C } = this.api.hap;
-    const known = (v: number | undefined): number => {
-      if (v === undefined) {
-        throw this.noResponse(); // no valid reading since startup
-      }
-      return v;
-    };
-    temp.getCharacteristic(C.CurrentTemperature)
-      .setProps({ minValue: -40, maxValue: 60 })
-      .onGet(() => this.read(() => known(reading()?.temperature)));
-    humidity.getCharacteristic(C.CurrentRelativeHumidity)
-      .onGet(() => this.read(() => known(reading()?.humidity)));
+    const tempChar = temp.getCharacteristic(C.CurrentTemperature).setProps({ minValue: -40, maxValue: 60 });
+    const humidityChar = humidity.getCharacteristic(C.CurrentRelativeHumidity);
+    // With no valid reading since startup, serve the cached one: a failed read would
+    // mark the whole ERV tile No Response.
+    tempChar.onGet(() => this.read(() => reading()?.temperature ?? (tempChar.value as number)));
+    humidityChar.onGet(() => this.read(() => reading()?.humidity ?? (humidityChar.value as number)));
   }
 }
 

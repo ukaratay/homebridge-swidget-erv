@@ -1,7 +1,7 @@
 {
   "name": "homebridge-swidget-erv",
   "displayName": "Swidget ERV",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Homebridge plugin for Panasonic ERVs on the Swidget Wi-Fi Control Module (WP100PBA), over the module's local API",
   "author": "Durmus Karatay",
   "main": "dist/index.js",
@@ -39,6 +39,7 @@
     "ws": "^8.23.1"
   },
   "devDependencies": {
+    "@homebridge/hap-nodejs": "2.3.1",
     "@types/node": "^24.13.3",
     "@types/ws": "^8.18.2",
     "homebridge": "^2.5.0",

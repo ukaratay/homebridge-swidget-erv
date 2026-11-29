@@ -27,6 +27,10 @@ test('a config that cannot run says why instead of throwing', () => {
   assert.match(parseConfig({ devices: [{ accessKey: 'k', boostMinutes: 241 }] }) as string, /boostMinutes/);
   assert.match(parseConfig({ devices: [{ accessKey: 'k', boostMinutes: 1.5 }] }) as string, /boostMinutes/);
   assert.match(parseConfig({ devices: [{ accessKey: 'a' }, { accessKey: 'b' }] }) as string, /only one device may leave out host/);
+  assert.match(parseConfig({ devices: [{ accessKey: 'k', boostMinutes: null }] }) as string, /boostMinutes/);
+  assert.match(parseConfig({ devices: [{ accessKey: 'k', boostMinutes: '' }] }) as string, /boostMinutes/);
+  assert.match(parseConfig({ devices: [{ accessKey: 'k', host: '10.0.0.1' }, { accessKey: 'k', host: '10.0.0.2' }] }) as string,
+    /same accessKey/);
 });
 
 test('the settings screen matches the platform and the options', () => {

@@ -27,9 +27,14 @@ export class SwidgetErvPlatform implements DynamicPlatformPlugin {
     const pins = new FilePinStore(join(api.user.storagePath(), `${PLUGIN_NAME}.json`));
     api.on('didFinishLaunching', () => {
       for (const [i, cfg] of devices.entries()) {
-        const device = new ErvDevice(this.deviceHost(i, devices.length), cfg, pins);
-        this.devices.push(device);
-        device.start();
+        try {
+          const device = new ErvDevice(this.deviceHost(i, devices.length), cfg, pins);
+          this.devices.push(device);
+          device.start();
+        } catch (err) {
+          // An escaped error here would make Homebridge terminate.
+          log.error(`${cfg.name}: could not start: ${(err as Error).stack ?? err}`);
+        }
       }
     });
     api.on('shutdown', () => this.devices.forEach((d) => d.stop()));

@@ -10,7 +10,7 @@ import { test } from 'node:test';
 import { WebSocketServer } from 'ws';
 
 import { pinId, type PinStore } from '../dist/pin-store.js';
-import { SwidgetClient } from '../dist/swidget-client.js';
+import { type ClientOptions, SwidgetClient } from '../dist/swidget-client.js';
 import { fakeLog, type Logged } from './helpers.js';
 
 const fixture = (name: string) => readFileSync(join(__dirname, '..', 'test', 'fixtures', name));
@@ -21,33 +21,63 @@ class MemoryPins implements PinStore {
   set(id: string, fp: string) { this.pins.set(id, fp); }
 }
 
+interface ModuleBehaviour {
+  /** Never answer the WebSocket upgrade. */
+  stallHandshake?: boolean;
+  /** Answer the upgrade with 401, as for a wrong key. */
+  rejectKey?: boolean;
+  /** Send no push on connect. */
+  quiet?: boolean;
+  /** Ignore requests. */
+  mute?: boolean;
+}
+
 /** A fake module on 127.0.0.1 with the given certificate. Records upgrade URLs and requests. */
-async function fakeModule(cert: 'a' | 'b') {
+async function fakeModule(cert: 'a' | 'b', behaviour: ModuleBehaviour = {}) {
   const server = https.createServer({ key: fixture(`test-${cert}.key`), cert: fixture(`test-${cert}.crt`) });
-  const wss = new WebSocketServer({ server });
+  const wss = new WebSocketServer({ noServer: true });
   const urls: string[] = [];
   const requests: Record<string, unknown>[] = [];
-  wss.on('connection', (ws, req) => {
+  const sockets = new Set<{ destroy(): void }>();
+  server.on('connection', (s) => sockets.add(s));
+  server.on('upgrade', (req, socket, head) => {
     urls.push(req.url ?? '');
-    ws.on('message', (data) => {
-      const msg = JSON.parse(String(data));
-      requests.push(msg);
-      ws.send(JSON.stringify({ request_id: msg.request_id, type: msg.type }));
+    if (behaviour.stallHandshake) {
+      return;
+    }
+    if (behaviour.rejectKey) {
+      socket.end('HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n');
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      ws.on('message', (data) => {
+        const msg = JSON.parse(String(data));
+        requests.push(msg);
+        if (!behaviour.mute) {
+          ws.send(JSON.stringify({ request_id: msg.request_id, type: msg.type }));
+        }
+      });
+      if (!behaviour.quiet) {
+        ws.send(JSON.stringify({ request_id: 'DYNAMIC_UPDATE', host: { components: { '0': { toggle: { state: 'on' }, status: 'normal' } } } }));
+      }
     });
-    ws.send(JSON.stringify({ request_id: 'DYNAMIC_UPDATE', host: { components: { '0': { toggle: { state: 'on' }, status: 'normal' } } } }));
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   const port = (server.address() as AddressInfo).port;
   return {
     port, urls, requests,
-    close: () => new Promise<void>((r) => { wss.clients.forEach((c) => c.terminate()); wss.close(); server.close(() => r()); }),
+    close: () => new Promise<void>((r) => {
+      wss.clients.forEach((c) => c.terminate());
+      sockets.forEach((s) => s.destroy());
+      server.close(() => r());
+    }),
   };
 }
 
-function client(port: number, pins: PinStore, logs: Logged[], events: Partial<ConstructorParameters<typeof SwidgetClient>[5]> = {}) {
-  return new SwidgetClient('127.0.0.1', 'the key', pins, pinId('the key'), fakeLog(logs), {
+function client(port: number, pins: PinStore, logs: Logged[], events: Partial<ConstructorParameters<typeof SwidgetClient>[4]> = {}, options: ClientOptions = {}) {
+  return new SwidgetClient('127.0.0.1', 'the key', pins, fakeLog(logs), {
     onMessage: () => {}, onConnected: () => {}, onDisconnected: () => {}, ...events,
-  }, port);
+  }, { port, ...options });
 }
 
 function until(check: () => boolean, ms = 3_000): Promise<void> {
@@ -116,4 +146,67 @@ test('a different certificate later is refused before the key is sent', async ()
 test('a request while disconnected fails at once', async () => {
   const c = client(1, new MemoryPins(), []);
   await assert.rejects(c.command('speed', 'low'), /not connected/);
+});
+
+test('a module that never answers the handshake is retried', async () => {
+  const mod = await fakeModule('a', { stallHandshake: true });
+  let failures = 0;
+  const logs: Logged[] = [];
+  const c = client(mod.port, new MemoryPins(), logs, { onDisconnected: (n) => (failures = n) }, { connectTimeoutMs: 200 });
+  c.start();
+  await until(() => failures > 0);
+  assert.ok(logs.some((l) => /no handshake within/.test(l.message)));
+  c.stop();
+  await mod.close();
+});
+
+test('a rejected access key is reported as such, and the key is not logged', async () => {
+  const mod = await fakeModule('a', { rejectKey: true });
+  let failures = 0;
+  const logs: Logged[] = [];
+  const c = client(mod.port, new MemoryPins(), logs, { onDisconnected: (n) => (failures = n) });
+  c.start();
+  await until(() => failures > 0);
+  assert.ok(logs.some((l) => l.level === 'error' && /rejected the access key \(HTTP 401\)/.test(l.message)));
+  assert.ok(!logs.some((l) => l.message.includes('the key')));
+  c.stop();
+  await mod.close();
+});
+
+test('after a quiet spell the client asks for the state, and stays connected when answered', async () => {
+  const mod = await fakeModule('a', { quiet: true });
+  let connects = 0;
+  const c = client(mod.port, new MemoryPins(), [], { onConnected: () => (connects += 1) }, { silenceMs: 100 });
+  c.start();
+  await until(() => mod.requests.filter((r) => r.type === 'state').length >= 2);
+  assert.equal(connects, 1);
+  c.stop();
+  await mod.close();
+});
+
+test('a connection that delivers nothing is never counted as healthy', async () => {
+  const mod = await fakeModule('a', { quiet: true, mute: true });
+  const counts: number[] = [];
+  let connected = false;
+  const c = client(mod.port, new MemoryPins(), [], { onConnected: () => (connected = true), onDisconnected: (n) => counts.push(n) });
+  c.start();
+  await until(() => connected);
+  c.reconnect();
+  await until(() => counts.length > 0);
+  assert.equal(counts[0], 1, 'open then close without a message is a failure, so the backoff grows');
+  c.stop();
+  await mod.close();
+});
+
+test('a pin that cannot be saved does not stop the connection', async () => {
+  const mod = await fakeModule('a');
+  const logs: Logged[] = [];
+  let connected = false;
+  const pins: PinStore = { get: () => undefined, set: () => { throw new Error('read-only file system'); } };
+  const c = client(mod.port, pins, logs, { onConnected: () => (connected = true) });
+  c.start();
+  await until(() => connected);
+  assert.ok(logs.some((l) => l.level === 'warn' && /could not save the certificate pin/.test(l.message)));
+  c.stop();
+  await mod.close();
 });

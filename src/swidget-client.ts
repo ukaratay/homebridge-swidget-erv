@@ -3,12 +3,13 @@
 // so a single connection is kinder to it than a socket plus REST calls.
 //
 // Nothing here knows about HomeKit. Every callback runs inside a try/catch, and no
-// method throws from a timer or socket event: nothing above those catches.
+// method throws from a timer or socket event: nothing above those catches, and
+// Homebridge answers an uncaught exception by terminating.
 
 import tls from 'node:tls';
 import WebSocket from 'ws';
 
-import type { PinStore } from './pin-store';
+import { pinId, type PinStore } from './pin-store';
 
 export interface ClientLog {
   info(message: string): void;
@@ -21,15 +22,18 @@ export interface ClientEvents {
   /** Every message from the module, replies included. */
   onMessage(message: Record<string, unknown>): void;
   onConnected(): void;
-  /** `failures` counts connection attempts that failed in a row. */
+  /** `failures` counts connection attempts in a row that never delivered a message. */
   onDisconnected(failures: number): void;
 }
 
+export interface ClientOptions {
+  /** The module always listens on 443; other values are for tests. */
+  port?: number;
+  connectTimeoutMs?: number;
+  silenceMs?: number;
+}
+
 const REQUEST_TIMEOUT_MS = 8_000;
-const CONNECT_TIMEOUT_MS = 10_000;
-// The module pushes at least every 10 s; three missed pushes mean the link is dead
-// even if TCP has not noticed.
-const SILENCE_LIMIT_MS = 35_000;
 const RETRY_MAX_MS = 60_000;
 
 export class CertificateMismatchError extends Error {}
@@ -48,24 +52,29 @@ export class SwidgetClient {
   private stopped = true;
   private retryTimer?: NodeJS.Timeout;
   private silenceTimer?: NodeJS.Timeout;
+  private readonly pinKey: string;
+  private readonly port: number;
+  private readonly connectTimeoutMs: number;
+  private readonly silenceMs: number;
 
   constructor(
     private host: string,
     private readonly accessKey: string,
     private readonly pins: PinStore,
-    private readonly pinKey: string,
     private readonly log: ClientLog,
     private readonly events: ClientEvents,
-    /** The module always listens on 443; other values are for tests. */
-    private readonly port = 443,
-  ) {}
+    options: ClientOptions = {},
+  ) {
+    this.pinKey = pinId(accessKey);
+    this.port = options.port ?? 443;
+    this.connectTimeoutMs = options.connectTimeoutMs ?? 10_000;
+    // Pushes came at least every 10 s in testing, but not always: after this much
+    // quiet the client asks for the state, and reconnects only if that goes unanswered.
+    this.silenceMs = options.silenceMs ?? 35_000;
+  }
 
   get currentHost(): string {
     return this.host;
-  }
-
-  get connected(): boolean {
-    return this.ws?.readyState === WebSocket.OPEN;
   }
 
   start(): void {
@@ -85,6 +94,11 @@ export class SwidgetClient {
   /** Use a new address from the next connection attempt on. */
   setHost(host: string): void {
     this.host = host;
+  }
+
+  /** Drops the connection; it is opened again as after any other drop. */
+  reconnect(): void {
+    this.ws?.terminate();
   }
 
   /** Sends one request and resolves with the reply that carries its request_id. */
@@ -120,31 +134,41 @@ export class SwidgetClient {
     if (this.stopped) {
       return;
     }
-    let socket: tls.TLSSocket;
     try {
-      socket = await this.openPinned();
+      const socket = await this.openPinned();
+      if (this.stopped) {
+        socket.destroy();
+        return;
+      }
+      this.openWebSocket(socket);
     } catch (err) {
-      this.failed(err as Error);
-      return;
+      this.failed(err as Error, false);
     }
-    if (this.stopped) {
-      socket.destroy();
-      return;
-    }
+  }
+
+  private openWebSocket(socket: tls.TLSSocket): void {
     // The key travels in the URL, so this URL is never logged.
     const authority = this.port === 443 ? this.host : `${this.host}:${this.port}`;
     const url = `wss://${authority}/api/v1/sock?x-secret-key=${encodeURIComponent(this.accessKey)}`;
-    const ws = new WebSocket(url, { createConnection: () => socket, handshakeTimeout: CONNECT_TIMEOUT_MS });
+    const ws = new WebSocket(url, { createConnection: () => socket });
     this.ws = ws;
-    let opened = false;
+    let delivered = false;
+    let lastError = '';
+    // ws's own handshakeTimeout never fires on a socket handed in ready-made.
+    const handshakeTimer = setTimeout(() => {
+      lastError = `no handshake within ${this.connectTimeoutMs / 1000} s`;
+      ws.terminate();
+    }, this.connectTimeoutMs);
 
     ws.on('open', () => {
-      opened = true;
-      this.failures = 0;
+      clearTimeout(handshakeTimer);
       this.armSilenceTimer();
       this.safely(() => this.events.onConnected());
     });
     ws.on('message', (data) => {
+      // Counted as healthy only once the module has actually said something.
+      delivered = true;
+      this.failures = 0;
       this.armSilenceTimer();
       let message: Record<string, unknown>;
       try {
@@ -161,9 +185,14 @@ export class SwidgetClient {
       this.safely(() => this.events.onMessage(message));
     });
     ws.on('error', (err) => {
-      this.log.debug(`${this.host}: WebSocket error: ${this.scrub(err.message)}`);
+      const rejected = /Unexpected server response: (401|403)/.exec(err.message);
+      const reason = rejected ? `the module rejected the access key (HTTP ${rejected[1]})` : this.scrub(err.message);
+      this.log.debug(`${this.host}: WebSocket error: ${reason}`);
+      // Keep the first reason: a forced close adds an error of its own.
+      lastError ||= reason;
     });
     ws.on('close', (code) => {
+      clearTimeout(handshakeTimer);
       if (this.ws === ws) {
         this.ws = undefined;
       }
@@ -172,11 +201,10 @@ export class SwidgetClient {
       if (this.stopped) {
         return;
       }
-      if (opened) {
+      if (delivered) {
         this.log.info(`${this.host}: connection closed (code ${code}); reconnecting`);
-        this.failures = 0;
       }
-      this.failed(new Error(opened ? 'closed' : `handshake failed (close code ${code})`), opened);
+      this.failed(new Error(lastError || `closed (code ${code})`), delivered);
     });
   }
 
@@ -188,36 +216,53 @@ export class SwidgetClient {
   private openPinned(): Promise<tls.TLSSocket> {
     return new Promise((resolve, reject) => {
       const socket = tls.connect({ host: this.host, port: this.port, rejectUnauthorized: false });
-      socket.setTimeout(CONNECT_TIMEOUT_MS, () => socket.destroy(new Error('timed out')));
+      socket.setTimeout(this.connectTimeoutMs, () => socket.destroy(new Error('timed out')));
       socket.once('error', reject);
       socket.once('secureConnect', () => {
-        socket.setTimeout(0);
-        socket.removeListener('error', reject);
-        const fingerprint = socket.getPeerCertificate().fingerprint256;
-        const pinned = this.pins.get(this.pinKey);
-        if (!fingerprint || (pinned && pinned !== fingerprint)) {
+        try {
+          socket.setTimeout(0);
+          socket.removeListener('error', reject);
+          const fingerprint = socket.getPeerCertificate().fingerprint256;
+          const pinned = this.pins.get(this.pinKey);
+          if (!fingerprint || (pinned && pinned !== fingerprint)) {
+            socket.destroy();
+            reject(new CertificateMismatchError(
+              'the module presented a different certificate than the first time, so the access key was not sent. ' +
+              'If the module was replaced, delete homebridge-swidget-erv.json from the Homebridge storage folder.',
+            ));
+            return;
+          }
+          if (!pinned) {
+            this.savePin(fingerprint);
+          }
+          resolve(socket);
+        } catch (err) {
           socket.destroy();
-          reject(new CertificateMismatchError(
-            'the module presented a different certificate than the first time, so the access key was not sent. ' +
-            'If the module was replaced, delete homebridge-swidget-erv.json from the Homebridge storage folder.',
-          ));
-          return;
+          reject(err as Error);
         }
-        if (!pinned) {
-          this.pins.set(this.pinKey, fingerprint);
-          this.log.info(`${this.host}: first connection; pinned the module's certificate (${fingerprint.slice(0, 23)}...)`);
-        }
-        resolve(socket);
       });
     });
   }
 
-  private failed(err: Error, wasOpen = false): void {
-    if (!wasOpen) {
+  private savePin(fingerprint: string): void {
+    try {
+      this.pins.set(this.pinKey, fingerprint);
+      this.log.info(`${this.host}: first connection; pinned the module's certificate (${fingerprint.slice(0, 23)}...)`);
+    } catch (err) {
+      // Still pinned for this run; the next start pins again on first use.
+      this.log.warn(`${this.host}: could not save the certificate pin: ${(err as Error).message}`);
+    }
+  }
+
+  private failed(err: Error, healthy: boolean): void {
+    if (this.stopped) {
+      return;
+    }
+    if (!healthy) {
       this.failures += 1;
       const message = `${this.host}: cannot connect: ${this.scrub(err.message)}`;
-      if (err instanceof CertificateMismatchError) {
-        // Worth repeating: it will not fix itself.
+      if (err instanceof CertificateMismatchError || /access key/.test(err.message)) {
+        // Worth repeating: neither fixes itself.
         if (this.failures === 1 || this.failures % 30 === 0) {
           this.log.error(message);
         }
@@ -228,7 +273,7 @@ export class SwidgetClient {
       }
     }
     this.safely(() => this.events.onDisconnected(this.failures));
-    const delay = wasOpen ? 1_000 : Math.min(1_000 * 2 ** Math.min(this.failures, 6), RETRY_MAX_MS);
+    const delay = healthy ? 1_000 : Math.min(1_000 * 2 ** Math.min(this.failures, 6), RETRY_MAX_MS);
     clearTimeout(this.retryTimer);
     this.retryTimer = setTimeout(() => void this.connect(), delay);
   }
@@ -236,9 +281,12 @@ export class SwidgetClient {
   private armSilenceTimer(): void {
     clearTimeout(this.silenceTimer);
     this.silenceTimer = setTimeout(() => {
-      this.log.info(`${this.host}: no message for ${SILENCE_LIMIT_MS / 1000} s; reconnecting`);
-      this.ws?.terminate();
-    }, SILENCE_LIMIT_MS);
+      // Any reply re-arms the timer through the message handler.
+      this.request('state').catch(() => {
+        this.log.info(`${this.host}: no message for ${this.silenceMs / 1000} s and no answer; reconnecting`);
+        this.ws?.terminate();
+      });
+    }, this.silenceMs);
   }
 
   private rejectPending(reason: string): void {
